@@ -7,7 +7,7 @@ extension Notification.Name {
 }
 
 enum TodoCategory: String, CaseIterable, Codable, Identifiable {
-    case finance, study, events, life, work
+    case finance, study, events, work, life
 
     var id: String { rawValue }
 
@@ -61,6 +61,8 @@ struct TodoTask: Identifiable, Codable {
     var completedAt: Date? = nil
     var scheduledFor: Date? = nil
     var boldSpans: [BoldSpan]? = nil
+    var redSpans: [BoldSpan]? = nil
+    var highlightSpans: [BoldSpan]? = nil
     var repeatRule: RepeatRule? = nil
     var completedOn: [Date]? = nil
 }
@@ -87,26 +89,53 @@ private struct StoredCategory: Decodable {
 @MainActor
 final class TodoStore: ObservableObject {
     @Published private(set) var tasks: [TodoTask] = [] {
-        didSet { save() }
+        didSet { if !isLoading { save() } }
     }
     @Published private(set) var saveError: String?
 
     private let fileURL: URL
+    private var isLoading = true
+    private var lastSavedData: Data?
+    private(set) var backupURL: URL?
 
-    init() {
+    /// The default location and JSON schema match v1.4/v1.5 exactly.
+    /// Tests pass a temporary file so they never write to the user's schedules.
+    init(fileURL: URL? = nil) {
         let directory = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
         )[0].appendingPathComponent("StickyTodos", isDirectory: true)
-        fileURL = directory.appendingPathComponent("tasks.json")
+        self.fileURL = fileURL ?? directory.appendingPathComponent("tasks.json")
 
-        if FileManager.default.fileExists(atPath: fileURL.path) {
+        defer { isLoading = false }
+        if FileManager.default.fileExists(atPath: self.fileURL.path) {
             do {
-                let data = try Data(contentsOf: fileURL)
+                let data = try Data(contentsOf: self.fileURL)
                 let decoded = try JSONDecoder().decode([TodoTask].self, from: data)
                 let storedCategories = try JSONDecoder().decode(
                     [StoredCategory].self, from: data
                 )
+                lastSavedData = data
+
+                // Keep the original bytes, including dates and recurrence history.
+                // If a backup cannot be written, do not allow overwriting the source.
+                let backups = self.fileURL.deletingLastPathComponent()
+                    .appendingPathComponent("Backups", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: backups, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                let stamp = ISO8601DateFormatter().string(from: Date())
+                    .replacingOccurrences(of: ":", with: "-")
+                let backup = backups.appendingPathComponent(
+                    "tasks-before-v1.6-" + stamp + "-" + UUID().uuidString + ".json"
+                )
+                try data.write(to: backup, options: .withoutOverwriting)
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600], ofItemAtPath: backup.path
+                )
+                backupURL = backup
+
                 let needsMigration = decoded.contains { $0.scheduledFor == nil }
                     || storedCategories.contains { $0.category == "content" }
                 tasks = decoded.map { task in
@@ -116,9 +145,10 @@ final class TodoStore: ObservableObject {
                     }
                     return updated
                 }
+                isLoading = false
                 if needsMigration { save() }
             } catch {
-                saveError = "任务文件读取失败，原文件已保留。"
+                saveError = "读取或备份失败，原日程文件已保留；请勿在此状态下继续编辑。"
             }
         }
     }
@@ -127,14 +157,22 @@ final class TodoStore: ObservableObject {
         _ rawTitle: String,
         to category: TodoCategory,
         on date: Date,
-        repeatRule: RepeatRule? = nil
+        repeatRule: RepeatRule? = nil,
+        boldSpans: [BoldSpan] = [],
+        redSpans: [BoldSpan] = [],
+        highlightSpans: [BoldSpan] = []
     ) {
-        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let hasFormatting = !boldSpans.isEmpty || !redSpans.isEmpty || !highlightSpans.isEmpty
+        let title = hasFormatting ? rawTitle : trimmed
         tasks.append(TodoTask(
             title: title,
             category: category,
             scheduledFor: Calendar.current.startOfDay(for: date),
+            boldSpans: RichTextFormatting.normalizedSpans(boldSpans, in: title),
+            redSpans: RichTextFormatting.normalizedSpans(redSpans, in: title),
+            highlightSpans: RichTextFormatting.normalizedSpans(highlightSpans, in: title),
             repeatRule: repeatRule
         ))
     }
@@ -157,7 +195,10 @@ final class TodoStore: ObservableObject {
         tasks[index].completedAt = tasks[index].isDone ? Date() : nil
     }
 
-    func rename(_ id: UUID, to rawTitle: String, boldSpans: [BoldSpan]) {
+    func rename(
+        _ id: UUID, to rawTitle: String, boldSpans: [BoldSpan],
+        redSpans: [BoldSpan] = [], highlightSpans: [BoldSpan] = []
+    ) {
         guard !rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let index = tasks.firstIndex(where: { $0.id == id }) else { return }
         var updated = tasks[index]
@@ -165,6 +206,10 @@ final class TodoStore: ObservableObject {
         updated.boldSpans = RichTextFormatting.normalizedSpans(
             boldSpans, in: rawTitle
         )
+        let red = RichTextFormatting.normalizedSpans(redSpans, in: rawTitle)
+        let highlighted = RichTextFormatting.normalizedSpans(highlightSpans, in: rawTitle)
+        updated.redSpans = red.isEmpty ? nil : red
+        updated.highlightSpans = highlighted.isEmpty ? nil : highlighted
         tasks[index] = updated
     }
 
@@ -177,10 +222,50 @@ final class TodoStore: ObservableObject {
         tasks[index].scheduledFor = Calendar.current.startOfDay(for: date)
     }
 
+    /// Reorder the stored array itself, preserving every task's ID and metadata.
+    /// Dropping into another category moves the task there; dates are unchanged.
+    func move(
+        _ id: UUID, to category: TodoCategory,
+        relativeTo targetID: UUID? = nil, after: Bool = false
+    ) {
+        guard let source = tasks.firstIndex(where: { $0.id == id }),
+              targetID != id else { return }
+        if let targetID {
+            guard tasks.contains(where: {
+                $0.id == targetID && $0.category == category
+            }) else { return }
+        }
+        var reordered = tasks
+        var moving = reordered.remove(at: source)
+        moving.category = category
+        let insertion: Int
+        if let targetID,
+           let target = reordered.firstIndex(where: { $0.id == targetID }) {
+            insertion = target + (after ? 1 : 0)
+        } else {
+            insertion = reordered.lastIndex(where: { $0.category == category })
+                .map { $0 + 1 } ?? reordered.endIndex
+        }
+        reordered.insert(moving, at: insertion)
+        tasks = reordered
+    }
+
     func isDone(_ task: TodoTask, on date: Date) -> Bool {
         guard task.repeatRule != nil else { return task.isDone }
         return (task.completedOn ?? []).contains {
             Calendar.current.isDate($0, inSameDayAs: date)
+        }
+    }
+
+    var completedOccurrenceCount: Int {
+        tasks.reduce(0) { total, task in
+            if task.repeatRule != nil {
+                let dates = Set((task.completedOn ?? []).map {
+                    Calendar.current.startOfDay(for: $0)
+                })
+                return total + dates.count
+            }
+            return total + (task.isDone ? 1 : 0)
         }
     }
 
@@ -219,19 +304,27 @@ final class TodoStore: ObservableObject {
     }
 
     private func save() {
-        // A failed read must never be replaced with an empty task list.
-        guard saveError == nil else { return }
+        // A failed read/backup or a conflicting writer must never replace the file.
+        guard !isLoading, saveError == nil else { return }
         do {
+            let exists = FileManager.default.fileExists(atPath: fileURL.path)
+            let currentData = exists ? try Data(contentsOf: fileURL) : nil
+            guard currentData == lastSavedData else {
+                saveError = "日程文件已被其他版本修改，已停止写入以保护数据。请退出其他版本并重新打开本应用。"
+                return
+            }
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             let data = try JSONEncoder().encode(tasks)
             try data.write(to: fileURL, options: .atomic)
+            lastSavedData = data
         } catch {
-            saveError = "保存失败：\(error.localizedDescription)"
+            saveError = "保存失败，原文件已保留：\(error.localizedDescription)"
         }
     }
+
 }
 
 private enum WindowMode: String, CaseIterable, Identifiable {
@@ -278,7 +371,8 @@ private final class DesktopWindowView: NSView {
         window.backgroundColor = .clear
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
+        // Task rows own their drag gestures; only the header moves the window.
+        window.isMovableByWindowBackground = false
         switch mode {
         case .desktop:
             // Above Finder's desktop icons, but behind ordinary app windows.
@@ -315,28 +409,35 @@ private struct WindowAccessor: NSViewRepresentable {
     }
 }
 
-private enum TaskTab: String, CaseIterable, Identifiable {
-    case todo = "待办"
-    case done = "已完成"
-    var id: String { rawValue }
+private final class WindowDragView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+private struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowDragView { WindowDragView() }
+    func updateNSView(_ view: WindowDragView, context: Context) { }
 }
 
 struct ContentView: View {
     @EnvironmentObject private var store: TodoStore
+    @StateObject private var personalization = PersonalizationStore()
     @AppStorage("StickyTodos.windowMode") private var windowMode = WindowMode.desktop.rawValue
     @FocusState private var addFieldFocused: Bool
-    @State private var tab: TaskTab = .todo
+    @StateObject private var taskDrag = TaskDragState()
     @State private var category: TodoCategory = .work
     @State private var newTitle = ""
     @State private var collapsed: Set<TodoCategory> = []
     @State private var selectedDate = Calendar.current.startOfDay(for: Date())
     @State private var showingCalendar = false
     @State private var showingRepeatCreator = false
+    @State private var showingRichCreator = false
+    @State private var showingPersonalization = false
 
     private var visibleTasks: [TodoTask] {
         store.tasks.filter { task in
             store.isScheduled(task, on: selectedDate)
-                && store.isDone(task, on: selectedDate) == (tab == .done)
         }
     }
 
@@ -349,10 +450,8 @@ struct ContentView: View {
             header
             dateNavigation
                 .padding(.top, 14)
-            tabs
-                .padding(.top, 14)
-                .padding(.bottom, 12)
-
+            GrowthTreeView(completedCount: store.completedOccurrenceCount)
+                .padding(.top, 12)
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     if visibleTasks.isEmpty {
@@ -360,37 +459,37 @@ struct ContentView: View {
                     }
                     ForEach(TodoCategory.allCases) { group in
                         let items = visibleTasks.filter { $0.category == group }
-                        if tab == .todo || !items.isEmpty {
-                            categorySection(group, items: items)
-                        }
+                        categorySection(group, items: items)
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let error = store.saveError {
                 Text(error)
-                    .font(.system(size: 10))
+                    .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(.red)
                     .padding(.bottom, 8)
             }
 
             addBar
                 .padding(.top, 14)
+            Text("拖动任务右侧的六个点调整顺序")
+                .font(.system(size: 10, design: .rounded))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 7)
         }
         .padding(22)
-        .frame(minWidth: 330, idealWidth: 370, minHeight: 420, idealHeight: 520)
+        .frame(minWidth: 350, idealWidth: 390, minHeight: 490, idealHeight: 610)
         .background {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(.regularMaterial)
+                .fill(StickyPalette.canvas.opacity(0.98))
                 .overlay {
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(Color(nsColor: .windowBackgroundColor).opacity(0.78))
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(.white.opacity(0.38), lineWidth: 1)
+                        .strokeBorder(StickyPalette.ink.opacity(0.12), lineWidth: 1)
                 }
         }
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -403,20 +502,37 @@ struct ContentView: View {
             RepeatTaskForm(startDate: selectedDate) { title, selectedCategory, date, rule in
                 store.add(title, to: selectedCategory, on: date, repeatRule: rule)
                 selectedDate = date
-                tab = .todo
                 collapsed.remove(selectedCategory)
                 showingRepeatCreator = false
             }
+            .environmentObject(personalization)
+        }
+        .sheet(isPresented: $showingRichCreator) {
+            TaskTextForm(heading: "新建任务", categoryName: personalization.name(for: category), title: newTitle,
+                         onCancel: { showingRichCreator = false }) { title, bold, red, highlight in
+                store.add(title, to: category, on: selectedDate,
+                          boldSpans: bold, redSpans: red, highlightSpans: highlight)
+                newTitle = ""
+                collapsed.remove(category)
+                showingRichCreator = false
+            }
+        }
+        .sheet(isPresented: $showingPersonalization) {
+            PersonalizationForm(settings: personalization)
         }
     }
 
     private var header: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("TODO / 待办")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(2)
-                    .foregroundStyle(.secondary)
+                Text("StickyTodos")
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .foregroundStyle(StickyPalette.ink)
+                Text(personalization.motto)
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(StickyPalette.ink.opacity(0.58))
+                    .lineLimit(2)
+                    .help(personalization.motto)
             }
             Spacer()
             Menu {
@@ -441,6 +557,10 @@ struct ContentView: View {
             .help("显示位置：\(selectedWindowMode.title)")
 
             Menu {
+                Text("StickyTodos v1.9.0")
+                Divider()
+                Button("自定义板块名称与激励语…") { showingPersonalization = true }
+                Divider()
                 Button("新建重复待办…") { showingRepeatCreator = true }
                 Divider()
                 Button("退出应用") { NSApplication.shared.terminate(nil) }
@@ -452,6 +572,7 @@ struct ContentView: View {
             .menuStyle(.borderlessButton)
             .frame(width: 26)
         }
+        .background(WindowDragHandle())
     }
 
     private var dateNavigation: some View {
@@ -474,7 +595,7 @@ struct ContentView: View {
                     Image(systemName: "calendar")
                         .font(.system(size: 12))
                 }
-                .font(.system(size: 14, weight: .medium, design: .monospaced))
+                .font(.system(size: 14, weight: .medium))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -503,10 +624,14 @@ struct ContentView: View {
                     selectedDate = Calendar.current.startOfDay(for: Date())
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
             }
         }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(StickyPalette.paper.opacity(0.85),
+                    in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func moveDate(by days: Int) {
@@ -517,35 +642,10 @@ struct ContentView: View {
         ) ?? selectedDate
     }
 
-    private var tabs: some View {
-        HStack(spacing: 4) {
-            ForEach(TaskTab.allCases) { item in
-                Button {
-                    tab = item
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 11, weight: tab == item ? .semibold : .regular, design: .monospaced))
-                        .foregroundStyle(tab == item ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background {
-                            if tab == item {
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(.white.opacity(0.53))
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .background(.black.opacity(0.045), in: RoundedRectangle(cornerRadius: 11))
-    }
-
     private var emptyState: some View {
-        Text(tab == .todo ? "这一天还没有待办。" : "这一天还没有已完成的任务。")
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.tertiary)
+        Text("这一天还没有任务。")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -560,26 +660,42 @@ struct ContentView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
+                    Circle().fill(StickyPalette.category(group))
+                        .frame(width: 7, height: 7)
                     Image(systemName: collapsed.contains(group) ? "chevron.right" : "chevron.down")
                         .font(.system(size: 8, weight: .bold))
-                    Text(group.title)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    Text(personalization.name(for: group))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
                     if !items.isEmpty {
                         Text("\(items.count)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(StickyPalette.ink)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button("重命名板块…") { showingPersonalization = true }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(StickyPalette.category(group).opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: 9))
+            .taskCategoryDropTarget(group, drag: taskDrag) {
+                collapsed.remove(group)
+            }
+            .help("拖入任务可移到“\(personalization.name(for: group))”末尾；重复任务会整体移动")
 
             if !collapsed.contains(group) {
                 ForEach(items) { task in
-                    TaskRow(task: task, viewedDate: selectedDate)
+                    TaskRow(task: task, viewedDate: selectedDate, drag: taskDrag)
                         .environmentObject(store)
+                        .environmentObject(personalization)
+                        .reorderableTask(task, drag: taskDrag)
                 }
             }
         }
@@ -592,7 +708,7 @@ struct ContentView: View {
                     Button {
                         category = group
                     } label: {
-                        Label(group.title, systemImage: group.symbol)
+                        Label(personalization.name(for: group), systemImage: group.symbol)
                     }
                 }
             } label: {
@@ -603,13 +719,21 @@ struct ContentView: View {
             }
             .menuStyle(.borderlessButton)
             .frame(width: 24)
-            .help("分类：\(category.title)")
+            .help("分类：\(personalization.name(for: category))")
 
             TextField("添加新任务…", text: $newTitle)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .focused($addFieldFocused)
                 .onSubmit(addTask)
+
+            Button { showingRichCreator = true } label: {
+                Image(systemName: "textformat")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .help("打开文字编辑器，创建带加粗、红字或高亮的任务")
 
             Button(action: addTask) {
                 Image(systemName: "plus")
@@ -621,14 +745,15 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
-        .background(.white.opacity(0.38), in: RoundedRectangle(cornerRadius: 10))
+        .background(StickyPalette.paper, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(StickyPalette.ink.opacity(0.14)))
     }
 
     private func addTask() {
         guard !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         store.add(newTitle, to: category, on: selectedDate)
         newTitle = ""
-        tab = .todo
         collapsed.remove(category)
         addFieldFocused = true
     }
@@ -636,18 +761,31 @@ struct ContentView: View {
 
 private struct TaskRow: View {
     @EnvironmentObject private var store: TodoStore
+    @EnvironmentObject private var personalization: PersonalizationStore
     @State private var isEditing = false
-    @State private var editedTitle = ""
-    @State private var editedSpans: [BoldSpan] = []
-    @State private var editorHandle = RichTextEditorHandle()
     @State private var showingDatePicker = false
     @State private var dateDraft = Date()
 
     let task: TodoTask
     let viewedDate: Date
+    let drag: TaskDragState
 
     private var completed: Bool {
         store.isDone(task, on: viewedDate)
+    }
+
+    private var peers: [TodoTask] {
+        store.tasks.filter {
+            $0.category == task.category && store.isScheduled($0, on: viewedDate)
+        }
+    }
+
+    private var position: Int { peers.firstIndex(where: { $0.id == task.id }) ?? 0 }
+
+    private func moveBy(_ offset: Int) {
+        let target = position + offset
+        guard peers.indices.contains(target) else { return }
+        store.move(task.id, to: task.category, relativeTo: peers[target].id, after: offset > 0)
     }
 
     var body: some View {
@@ -656,20 +794,26 @@ private struct TaskRow: View {
                 store.toggle(task.id, on: viewedDate)
             } label: {
                 Image(systemName: completed ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 14, weight: .light))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(completed ? .secondary : .primary)
             }
             .buttonStyle(.plain)
             .help(completed ? "标记为待办" : "标记为完成")
 
-            RichTextFormatting.displayText(task.title, spans: task.boldSpans ?? [])
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(completed ? .secondary : .primary)
+            RichTextFormatting.displayText(
+                task.title,
+                boldSpans: task.boldSpans ?? [],
+                redSpans: task.redSpans ?? [],
+                highlightSpans: task.highlightSpans ?? []
+            )
                 .strikethrough(completed)
+                .opacity(completed ? 0.70 : 1)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2, perform: startEdit)
+                .onDrag { drag.provider(for: task.id) }
+                .help("拖动右侧六个点排序；双击文字编辑")
 
             if let rule = task.repeatRule {
                 Image(systemName: "repeat")
@@ -677,11 +821,18 @@ private struct TaskRow: View {
                     .foregroundStyle(.secondary)
                     .help(rule.title + "重复")
             }
+            TaskDragHandle(task: task, drag: drag)
+                .frame(width: 24, height: 24)
         }
         .padding(.leading, 3)
         .padding(.vertical, 2)
         .contextMenu {
-            Button("编辑任务文字…") { startEdit() }
+            Button("上移一位") { moveBy(-1) }
+                .disabled(position == 0)
+            Button("下移一位") { moveBy(1) }
+                .disabled(position >= peers.count - 1)
+            Divider()
+            Button("选中文字并改色…") { startEdit() }
             Button("修改日期…") {
                 dateDraft = task.scheduledFor ?? task.createdAt
                 showingDatePicker = true
@@ -692,44 +843,19 @@ private struct TaskRow: View {
             ) { store.delete(task.id) }
         }
         .sheet(isPresented: $isEditing) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("编辑任务")
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                Text("选中文字后点击 B，或按 ⌘B 加粗／取消加粗")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                RichTextEditor(
-                    text: $editedTitle,
-                    spans: $editedSpans,
-                    handle: editorHandle
-                )
-                .frame(height: 120)
-                .background(
-                    Color(nsColor: .textBackgroundColor),
-                    in: RoundedRectangle(cornerRadius: 8)
-                )
-                HStack {
-                    Button {
-                        editorHandle.toggleBold()
-                    } label: {
-                        Text("B").bold().frame(width: 26)
-                    }
-                    .help("加粗选中文字（⌘B）")
-                    Spacer()
-                    Button("取消") { isEditing = false }
-                    Button("保存") { commitEdit() }
-                        .disabled(editedTitle.trimmingCharacters(
-                            in: .whitespacesAndNewlines
-                        ).isEmpty)
-                }
+            TaskTextForm(heading: "编辑任务", categoryName: personalization.name(for: task.category),
+                         title: task.title, bold: task.boldSpans ?? [],
+                         red: task.redSpans ?? [], highlight: task.highlightSpans ?? [],
+                         onCancel: { isEditing = false }) { title, bold, red, highlight in
+                store.rename(task.id, to: title, boldSpans: bold,
+                             redSpans: red, highlightSpans: highlight)
+                isEditing = false
             }
-            .padding(18)
-            .frame(width: 350)
         }
         .popover(isPresented: $showingDatePicker) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("修改任务日期")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12, weight: .semibold))
                 DatePicker("日期", selection: $dateDraft, displayedComponents: .date)
                     .datePickerStyle(.graphical)
                     .labelsHidden()
@@ -748,20 +874,35 @@ private struct TaskRow: View {
     }
 
     private func startEdit() {
-        editedTitle = task.title
-        editedSpans = task.boldSpans ?? []
         isEditing = true
-    }
-
-    private func commitEdit() {
-        store.rename(task.id, to: editedTitle, boldSpans: editedSpans)
-        isEditing = false
     }
 }
 
+#if !STICKYTODOS_TESTING
 @main
 struct StickyTodosApp: App {
-    @StateObject private var store = TodoStore()
+    @StateObject private var store: TodoStore
+
+    init() {
+        // An older app has an in-memory copy of the same JSON. Ask the user to
+        // quit it first, rather than allowing two versions to overwrite each other.
+        let other = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "local.stickytodos.app"
+        ).first { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            && !$0.isTerminated }
+        if let other {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "请先退出正在运行的 StickyTodos"
+            alert.informativeText = "为保护已有日程，请从旧版右上角的 … 菜单选择退出应用，再打开新版。"
+            alert.addButton(withTitle: "知道了")
+            alert.runModal()
+            other.activate(options: [.activateAllWindows])
+            exit(EXIT_SUCCESS)
+        }
+        _store = StateObject(wrappedValue: TodoStore())
+    }
 
     var body: some Scene {
         WindowGroup("Todo 便签") {
@@ -769,7 +910,7 @@ struct StickyTodosApp: App {
                 .environmentObject(store)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 370, height: 520)
+        .defaultSize(width: 390, height: 610)
         .commands {
             CommandGroup(replacing: .newItem) { }
             CommandMenu("任务") {
@@ -783,3 +924,5 @@ struct StickyTodosApp: App {
         }
     }
 }
+
+#endif

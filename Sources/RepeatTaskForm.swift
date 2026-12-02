@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RepeatTaskForm: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var personalization: PersonalizationStore
     @FocusState private var titleFocused: Bool
     @State private var title = ""
     @State private var category: TodoCategory = .work
@@ -21,7 +22,7 @@ struct RepeatTaskForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("新建重复待办")
-                .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
 
             TextField("要重复做什么？", text: $title)
                 .textFieldStyle(.roundedBorder)
@@ -30,7 +31,7 @@ struct RepeatTaskForm: View {
 
             Picker("分类", selection: $category) {
                 ForEach(TodoCategory.allCases) { item in
-                    Text(item.title).tag(item)
+                    Text(personalization.name(for: item)).tag(item)
                 }
             }
 
