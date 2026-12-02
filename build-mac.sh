@@ -23,10 +23,16 @@ cat > "$contents_dir/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Todo 便签</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.4</string>
-  <key>CFBundleVersion</key><string>5</string>
+  <key>CFBundleShortVersionString</key><string>1.9.0</string>
+  <key>CFBundleVersion</key><string>12</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>UTExportedTypeDeclarations</key>
+  <array><dict>
+    <key>UTTypeIdentifier</key><string>local.stickytodos.task</string>
+    <key>UTTypeDescription</key><string>StickyTodos Task</string>
+    <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+  </dict></array>
 </dict>
 </plist>
 PLIST
@@ -36,9 +42,14 @@ xcrun swiftc \
   -O \
   -target "$(uname -m)-apple-macosx13.0" \
   -framework AppKit \
+  -framework SceneKit \
   -framework SwiftUI \
   -o "$contents_dir/MacOS/StickyTodos" \
   "$project_dir/Sources/"*.swift
+
+# Finder metadata on a locally generated bundle can prevent ad-hoc signing.
+xattr -cr "$app_dir"
+codesign --force --sign - "$app_dir"
 
 echo "已生成 $app_dir"
 echo "运行：open '$app_dir'"

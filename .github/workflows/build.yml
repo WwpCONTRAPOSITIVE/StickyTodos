@@ -11,3 +11,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile StickyTodos
         run: bash build-mac.sh
+      - name: Verify data and formatting behavior
+        run: bash test-mac.sh
